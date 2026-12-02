@@ -273,7 +273,6 @@ typedef struct {
     uint32_t pitch;                     /* bytes per row, from CONTROL1  */
     uint32_t color;                     /* NV097 colour-format code      */
     uint32_t addr_u, addr_v;            /* wrap mode per axis            */
-    uint32_t border;                    /* SET_TEXTURE_BORDER_COLOR      */
     uint32_t palette;                   /* guest address of the CLUT, P8 */
     uint32_t levels;                    /* mip levels, from FORMAT       */
     uint32_t filter;                    /* SET_TEXTURE_FILTER            */
@@ -960,6 +959,7 @@ static void clear_surface(uint32_t param)
                          s_gpu.zstencil_clear);
         s_gpu.clears++;
         return;
+    }
     if (getenv("RECOMP_RT_TRACE")) {
         static volatile LONG n;
         uint32_t b = dma_resolve(s_gpu.color_offset);
@@ -3265,8 +3265,96 @@ static void xf_rows_parallel(const XfTri *T, int ntris, long px,
         s_raster_last_workers = ran;
     }
 }
+#endif
 
 int nv2a_raster_pool_size(void) { return raster_pool_size(); }
+
+/* ---- the SSX 3 port's job runner and counters ----------------------------
+ * pool_run_n(job, m): job(k, m) for k = 0..m-1 on threads of their own (the
+ * caller takes the last share) -- the CPU vertex programs of a big batch
+ * (vsh_job) and texture decodes run split this way. A pool of its own, so
+ * the raster pool's batching stays upstream's. */
+#if defined(_WIN32)
+static struct {
+    int n;
+    HANDLE start[NV_RASTER_MAX_THREADS], done;
+    volatile LONG pending;
+    void (*job)(int k, int n);
+    int job_n;
+} s_jpool;
+
+static DWORD WINAPI job_worker(LPVOID arg)
+{
+    int k = (int)(intptr_t)arg;
+    for (;;) {
+        WaitForSingleObject(s_jpool.start[k], INFINITE);
+        s_jpool.job(k, s_jpool.job_n);
+        if (InterlockedDecrement(&s_jpool.pending) == 0)
+            SetEvent(s_jpool.done);
+    }
+    return 0;
+}
+
+static void pool_run_n(void (*job)(int k, int n), int m)
+{
+    int k;
+    if (!s_jpool.n) {
+        int n = raster_pool_size();
+        s_jpool.n = 1;
+        if (n > 1 && (s_jpool.done = CreateEventA(NULL, FALSE, FALSE, NULL)) != NULL) {
+            for (k = 0; k < n - 1; k++) {
+                HANDLE t;
+                s_jpool.start[k] = CreateEventA(NULL, FALSE, FALSE, NULL);
+                t = s_jpool.start[k] ? CreateThread(NULL, 0, job_worker, (LPVOID)(intptr_t)k, 0, NULL) : NULL;
+                if (!t)
+                    break;
+                CloseHandle(t);
+            }
+            s_jpool.n = k + 1;
+        }
+    }
+    if (m > s_jpool.n)
+        m = s_jpool.n;
+    if (m <= 1) {
+        job(0, 1);
+        return;
+    }
+    s_jpool.job = job;
+    s_jpool.job_n = m;
+    s_jpool.pending = m - 1;
+    for (k = 0; k < m - 1; k++)
+        SetEvent(s_jpool.start[k]);
+    job(m - 1, m);
+    WaitForSingleObject(s_jpool.done, INFINITE);
+    s_jpool.job = NULL;
+}
+#else
+static void pool_run_n(void (*job)(int k, int n), int m)
+{
+    (void)m;
+    job(0, 1);
+}
+#endif
+
+static void pool_run(void (*job)(int k, int n))
+{
+    pool_run_n(job, raster_pool_size());
+}
+
+/* Batch mode flag (the executor's own triangles queue anyway, see
+ * xf_queue_push) and the draw in progress, for xbox_Nv2aDrawInfo. */
+static int s_defer;
+static volatile DWORD s_draw_t0;
+static volatile uint32_t s_draw_no, s_draw_prim, s_draw_n, s_draw_cw, s_draw_ch, s_draw_px;
+
+/* RECOMP_EXEC_STATS' flush line (nv2a_pb_scan.c): upstream's queue does not
+ * count parallel against serial flushes; reported as zero. */
+void nv2a_exec_flush_take(unsigned long *par, unsigned long *ser,
+                          unsigned long long *px_par, unsigned long long *px_ser)
+{
+    *par = *ser = 0;
+    *px_par = *px_ser = 0;
+}
 
 /* Triangles waiting for the end of their batch.
  *
@@ -5052,6 +5140,12 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             extern void xbox_Nv2aSoftwareMethod(uint32_t, uint32_t, uint32_t);
             xbox_Nv2aSoftwareMethod(subch, method, param);
         }
+        /* Upstream's flip hold (RECOMP_FLIP_PACING): the swap's interval
+         * holds the flip for its vblank (nv2a_flip_hold.h). */
+        if (param && nv2a_pb_exec_flip_pacing()) {
+            xbox_FlipHoldSwap(&s_flip_hold, param);
+            return;
+        }
         break;
     case NV097_SET_SURFACE_CLIP_HORIZONTAL:
         s_gpu.clip_raw_h = param;
@@ -5072,14 +5166,6 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     case 0x1D9C:                       /* SET_CLEAR_RECT_VERTICAL */
         s_gpu.clear_rect_v = param;
         s_gpu.clear_rect_set |= 2;
-        break;
-    case 0x1D98:                       /* SET_CLEAR_RECT_HORIZONTAL */
-        s_gpu.clear_rect_h = param;
-        s_gpu.clear_rect_set = 1;
-        break;
-    case 0x1D9C:                       /* SET_CLEAR_RECT_VERTICAL */
-        s_gpu.clear_rect_v = param;
-        s_gpu.clear_rect_set = 1;
         break;
     case NV097_SET_SURFACE_PITCH:
         s_gpu.pitch = param & 0xFFFF;      /* colour pitch; zeta is the top half */
@@ -5242,18 +5328,6 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         if (s_gpu.prim && s_gpu.idx_count < NV_MAX_INDICES)
             s_gpu.idx[s_gpu.idx_count++] = param;
         break;
-    case NV097_NO_OPERATION:
-        /* Non-zero, it is one of D3D's software methods, which the GPU traps
-         * to D3D's interrupt handler on the console. Only the swap's interval
-         * matters here (nv2a_flip_hold.h); the rest stays a no-op. */
-        if (!nv2a_pb_exec_flip_pacing()) {
-            if (!imm_vertex_method(method, param))
-                note_unhandled(method, param);   /* as before the hold */
-            break;
-        }
-        if (param)
-            xbox_FlipHoldSwap(&s_flip_hold, param);
-        return;
 
     case NV097_SET_FLIP_READ:
         if (s_ftrace == 2)

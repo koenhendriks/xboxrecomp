@@ -396,34 +396,6 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
 
 /* Alt+Enter / F11: borderless fullscreen on the window's monitor, and back.
  * (DXGI's own Alt+Enter, exclusive mode at the frame's 640x480, is off --
- * gpu_present.c; both presenters letterbox to any size.) */
-static void fb_toggle_fullscreen(HWND h)
-{
-    static int full;
-    static RECT saved;
-    static LONG_PTR saved_style;
-    if (!full) {
-        MONITORINFO mi;
-        mi.cbSize = sizeof mi;
-        if (!GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
-            return;
-        GetWindowRect(h, &saved);
-        saved_style = GetWindowLongPtrA(h, GWL_STYLE);
-        SetWindowLongPtrA(h, GWL_STYLE, (saved_style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
-        SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
-                     mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
-                     SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-        full = 1;
-    } else {
-        SetWindowLongPtrA(h, GWL_STYLE, saved_style);
-        SetWindowPos(h, NULL, saved.left, saved.top, saved.right - saved.left,
-                     saved.bottom - saved.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
-        full = 0;
-    }
-}
-
-/* Alt+Enter / F11: borderless fullscreen on the window's monitor, and back.
- * (DXGI's own Alt+Enter, exclusive mode at the frame's 640x480, is off --
  * gpu_present.c; the presenter letterboxes to any size.) */
 static void fb_toggle_fullscreen(HWND h)
 {
