@@ -1542,13 +1542,6 @@ MCPXAPUState *mcpx_apu_init_standalone(uint8_t *ram_ptr)
         warn_reportf_err(local_err, "mcpx_apu_monitor_init failed: ");
     }
 
-    /* RECOMP_MUTE=1: play silence (scripted test runs make no noise);
-     * everything else runs as usual, timing included. */
-    {
-        const char *m = getenv("RECOMP_MUTE");
-        if (m && *m && *m != '0')
-            g_audio_muted = 1;
-    }
     {
         const char *pf = getenv("RECOMP_APU_PACE_FRAMES");
         d->pace_frames = !pf || !*pf || *pf != '0';

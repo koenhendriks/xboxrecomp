@@ -91,6 +91,19 @@ void xa2_surround_push(const int16_t *s4, int n)
     }
 }
 
+/* RECOMP_MUTE=1 (scripted test runs): silence goes to the device, at the
+ * very end -- the mix, its timing and the RECOMP_AUDIO_WAV tap are as
+ * usual, so a muted run can still be checked for sound. */
+static int xa2_muted(void)
+{
+    static int m = -1;
+    if (m < 0) {
+        const char *e = getenv("RECOMP_MUTE");
+        m = e && *e && *e != '0';
+    }
+    return m;
+}
+
 static void sur_pop(int16_t out[4])
 {
     if (g_sur_r != g_sur_w) {
@@ -240,7 +253,9 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
         if (n > num_samples) n = num_samples;
         /* samples are always the stereo front pair; 5.1 adds the pushed
          * centre/LFE/rears beside each. */
-        if (g_xa2_ch == 6) {
+        if (xa2_muted()) {
+            memset(g_xa2_bufs[idx][g_xa2_fill], 0, (size_t)n * XA2_MAX_CHANNELS * sizeof(int16_t));
+        } else if (g_xa2_ch == 6) {
             int k;
             for (k = 0; k < n; k++) {
                 int16_t *o = g_xa2_bufs[idx][g_xa2_fill + k];

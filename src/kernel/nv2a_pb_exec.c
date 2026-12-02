@@ -4047,6 +4047,8 @@ static void raster_batch_program_impl(void)
         s_gpu.batches_program++;
         return;
     }
+    if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
+        return;
 
     if (s_vc_on < 0) {
         const char *e = getenv("RECOMP_VSH_CACHE");
